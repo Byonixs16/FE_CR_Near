@@ -225,7 +225,7 @@ class AccountInvoiceElectronic(models.Model):
         )
     error_count = fields.Integer(
         string="Number of errors",
-        default="0",
+        default=0,
         copy=False
     )
     not_loaded_invoice = fields.Char(
@@ -462,7 +462,7 @@ class AccountInvoiceElectronic(models.Model):
                         subject=_('Warning'),
                         body=no_sequence_message)
             else:
-                raise UserError('Tipo documento "%s" es inválido para una factura', tipo_documento)
+                raise UserError(_('Tipo documento "%s" es inválido para una factura') % tipo_documento)
 
         # Credit Note
         elif self.move_type == 'out_refund':
@@ -765,7 +765,7 @@ class AccountInvoiceElectronic(models.Model):
                                                  body=_('The Total amount of the Invoice for the Message Receiver is invalid'))
                                 continue
 
-                            xml = api_facturae.gen_xml_mr_43(
+                            xml = api_facturae.gen_xml_mr_44(
                                 inv.number_electronic, inv.partner_id.vat,
                                 inv.date_issuance,
                                 tipo, detalle_mensaje, inv.company_id.vat,
@@ -861,7 +861,7 @@ class AccountInvoiceElectronic(models.Model):
 
                                         self.message_post(
                                             body=message_description,
-                                            subtype='mail.mt_note',
+                                            subtype_xmlid='mail.mt_note',
                                             content_subtype='html')
 
                                         _logger.info(_(f'E-INV CR - Document Status:{inv.state_tributacion}'))
@@ -1109,9 +1109,9 @@ class AccountInvoiceElectronic(models.Model):
 
                             # Corregir error cuando un producto trae en el nombre "", por ejemplo: "disco duro"
                             # Esto no debería suceder, pero, si sucede, lo corregimos
-                            if inv_line.name[:156].find('"'):
-                                detalle_linea = inv_line.name[:160].replace(
-                                    '"', '')
+                            detalle_linea = (inv_line.name or '')[:160]
+                            if '"' in detalle_linea:
+                                detalle_linea = detalle_linea.replace('"', '')
 
                             line = {
                                 "cantidad": quantity,
@@ -1294,7 +1294,7 @@ class AccountInvoiceElectronic(models.Model):
                     total_impuestos = round(total_impuestos, 5)
                     total_descuento = round(total_descuento, 5)
                     # ESTE METODO GENERA EL XML DIRECTAMENTE DESDE PYTHON
-                    xml_string_builder = api_facturae.gen_xml_v43(
+                    xml_string_builder = api_facturae.gen_xml_v44(
                         inv, sale_conditions, total_servicio_gravado,
                         total_servicio_exento, total_servicio_exonerado,
                         total_mercaderia_gravado, total_mercaderia_exento,
@@ -1492,22 +1492,23 @@ class AccountInvoiceElectronic(models.Model):
             # Calcular si aplica IVA Devuelto
             # Sólo aplica para clínicas y para pago por tarjeta
             actividad_iva_devuelto = 'CLINICA, CENTROS MEDICOS, HOSPITALES PRIVADOS Y OTROS'
-            if inv.economic_activity_id.name == actividad_iva_devuelto and inv.payment_methods_id.sequence == '02':
+            if (inv.economic_activity_id and inv.economic_activity_id.name == actividad_iva_devuelto and inv.payment_methods_id and inv.payment_methods_id.sequence == '02'):
                 prod_iva_devuelto = self.env.ref('cr_electronic_invoice.product_iva_devuelto')
                 iva_devuelto = 0
                 for inv_line in inv.invoice_line_ids:
                     if inv_line.product_id:
                         # Remove any existing IVA Devuelto lines
                         if inv_line.product_id.id == prod_iva_devuelto.id:
-                            inv_line.unlink
+                            inv_line.unlink()
+
                         elif inv_line.product_id.categ_id.name == 'Servicios de Salud':
                             iva_devuelto += inv_line.price_tax
                 if iva_devuelto:
                     self.env['account.move.line'].create({
+                        'move_id': inv.id,
                         'name': 'IVA Devuelto',
-                        'invoice_id': inv.id,
                         'product_id': prod_iva_devuelto.id,
-                        'account_id': prod_iva_devuelto.property_account_income_id.id,
+                        'account_id': (prod_iva_devuelto.property_account_income_id.id or prod_iva_devuelto.categ_id.property_account_income_categ_id.id),
                         'price_unit': -iva_devuelto,
                         'quantity': 1,
                     })
@@ -1664,64 +1665,64 @@ class AccountInvoiceElectronic(models.Model):
     def action_invoice_sent(self):
         self.ensure_one()
 
-        if self.invoice_id.move_type in ['in_invoice', 'in_refund']:
-            email_template = self.env.ref('cr_electronic_invoice.email_template_invoice_vendor',
-                                          raise_if_not_found=False)
+        # Seleccionar plantilla según tipo de documento
+        if self.invoice_id and self.invoice_id.move_type in ['in_invoice', 'in_refund']:
+            email_template = self.env.ref(
+                'cr_electronic_invoice.email_template_invoice_vendor',
+                raise_if_not_found=False
+            )
         else:
-            email_template = self.env.ref('account.email_template_edi_invoice', raise_if_not_found=False)
+            email_template = self.env.ref(
+                'account.email_template_edi_invoice',
+                raise_if_not_found=False
+            )
 
-        email_template.attachment_ids = [(5, 0, 0)]
+        if email_template:
+            email_template.attachment_ids = [(5, 0, 0)]
 
+        # Idioma
         lang = False
         if email_template:
-            lang = email_template._render_lang(self.ids)[self.id]
+            lang = email_template._render_lang(self.ids).get(self.id)
         if not lang:
             lang = get_lang(self.env).code
 
-        if self.env.user.company_id.frm_ws_ambiente == 'disabled':
-            pass
-        elif self.partner_id and self.partner_id.email:  # and not i.partner_id.opt_out:
+        # Si Hacienda está deshabilitado, solo abre wizard sin adjuntos XML
+        if self.env.user.company_id.frm_ws_ambiente != 'disabled':
 
+            if not (self.partner_id and self.partner_id.email):
+                raise UserError(_('Partner is not assigne to this invoice'))
+
+            # Adjuntar XML comprobante
             domain = [('res_model', '=', self._name),
-                      ('res_id', '=', self.id),
-                      ('res_field', '=', 'xml_comprobante')]
+                    ('res_id', '=', self.id),
+                    ('res_field', '=', 'xml_comprobante')]
             attachment = self.env['ir.attachment'].sudo().search(domain, limit=1)
-            if attachment:
-                # attachment.name = self.fname_xml_comprobante
-
-                domain_resp = [('res_model', '=', self._name),
-                               ('res_id', '=', self.id),
-                               ('res_field', '=', 'xml_respuesta_tributacion')]
-                attachment_resp = self.env['ir.attachment'].sudo().search(domain_resp, limit=1)
-
-                if attachment_resp:
-                    # attachment_resp.name = self.fname_xml_respuesta_tributacion
-                    """ fname_xml_comprobante = self.fname_xml_comprobante
-                    fname_xml_respuesta_tributacion = self.fname_xml_respuesta_tributacion
-                    attach_copy = self.env['ir.attachment'].create({'name': fname_xml_comprobante,
-                                                                    'type': 'binary',
-                                                                    'datas': self.xml_comprobante,
-                                                                    'res_name': fname_xml_comprobante,
-                                                                    'mimetype': 'text/xml'})
-                    attach_resp_copy = self.env['ir.attachment'].create({'name': fname_xml_respuesta_tributacion,
-                                                                         'type': 'binary',
-                                                                         'datas': self.xml_respuesta_tributacion,
-                                                                         'res_name': fname_xml_respuesta_tributacion,
-                                                                         'mimetype': 'text/xml'})
-                    email_template.attachment_ids = [(6, 0, [attach_copy.id, attach_resp_copy.id])] """
-                    attach_copy = attachment.copy()
-                    attach_resp_copy = attachment_resp.copy()
-                    email_template.attachment_ids = [(6, 0, [attach_copy.id, attach_resp_copy.id])]
-                    ##email_template.attachment_ids = [(6, 0, [attachment.id, attachment_resp.id])]
-                else:
-                    raise UserError(_('Response XML from Hacienda has not been received'))
-            else:
+            if not attachment:
                 raise UserError(_('Invoice XML has not been generated for id:' + str(self.id)))
 
-        else:
-            raise UserError(_('Partner is not assigne to this invoice'))
+            # Adjuntar XML respuesta Hacienda
+            domain_resp = [('res_model', '=', self._name),
+                        ('res_id', '=', self.id),
+                        ('res_field', '=', 'xml_respuesta_tributacion')]
+            attachment_resp = self.env['ir.attachment'].sudo().search(domain_resp, limit=1)
+            if not attachment_resp:
+                raise UserError(_('Response XML from Hacienda has not been received'))
 
-        compose_form = self.env.ref('account.account_invoice_send_wizard_form', raise_if_not_found=False).sudo()
+            # Copias para no contaminar el attachment original
+            attach_copy = attachment.copy()
+            attach_resp_copy = attachment_resp.copy()
+
+            if email_template:
+                email_template.attachment_ids = [(6, 0, [attach_copy.id, attach_resp_copy.id])]
+
+        # Wizard form
+        compose_form = self.env.ref(
+            'account.account_invoice_send_wizard_form',
+            raise_if_not_found=False
+        ).sudo()
+        compose_form_id = compose_form.id if compose_form else False
+
         ctx = dict(
             default_model='account.move',
             default_res_id=self.id,
@@ -1741,8 +1742,10 @@ class AccountInvoiceElectronic(models.Model):
             'view_type': 'form',
             'view_mode': 'form',
             'res_model': 'account.invoice.send',
-            'views': [(compose_form.id, 'form')],
-            'view_id': compose_form.id,
+            'views': [(compose_form_id, 'form')] if compose_form_id else [],
+            'view_id': compose_form_id,
             'target': 'new',
             'context': ctx,
         }
+
+

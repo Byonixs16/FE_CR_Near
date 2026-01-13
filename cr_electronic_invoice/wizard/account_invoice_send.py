@@ -21,14 +21,19 @@ class AccountInvoiceSend(models.TransientModel):
                         active_ids_lang = active_records.filtered(lambda r: r.partner_id.lang == lang).ids
                         self_lang = self.with_context(active_ids=active_ids_lang, lang=lang)
                         self_lang.onchange_template_id()
-                        self_lang._send_email()
+                        if hasattr(self_lang, '_send_email'):
+                            self_lang._send_email()
                 else:
                     if move.state_tributacion == 'aceptado':
                         move.action_invoice_sent_mass()
         else:
-            self._send_email()
-        if self.is_print:
+            if hasattr(self, '_send_email'):
+                self._send_email()
+
+        if self.is_print and hasattr(self, '_print_document'):
             return self._print_document()
+
         return {
             'type': 'ir.actions.act_window_close'
         }
+
